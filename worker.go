@@ -17,7 +17,11 @@ func (w Worker) Start() {
 	go func() {
 		for {
 			// Put the worker to the worker threadpool
-			w.workerPool <- w.jobChannel
+			select {
+			case w.workerPool <- w.jobChannel:
+			case <-w.closeHandle:
+				return
+			}
 
 			select {
 			// Wait for the job

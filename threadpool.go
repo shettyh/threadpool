@@ -1,9 +1,13 @@
 package threadpool
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
 var (
-	ErrQueueFull = fmt.Errorf("queue is full, not able add the task")
+	ErrPoolClosed = fmt.Errorf("thread pool is closed")
+	ErrQueueFull  = fmt.Errorf("queue is full, not able add the task")
 )
 
 //ThreadPool type for holding the workers and handle the job requests
@@ -13,6 +17,7 @@ type ThreadPool struct {
 
 	jobQueue    chan interface{}
 	workerPool  chan chan interface{}
+	closeOnce   sync.Once
 	closeHandle chan bool // Channel used to stop all the workers
 }
 
@@ -26,13 +31,21 @@ func NewThreadPool(noOfWorkers int, queueSize int64) *ThreadPool {
 	return threadPool
 }
 
-func (t *ThreadPool) submitTask( task interface{}) error {
-	// Add the task to the job queue
-	if len(t.jobQueue) == int(t.queueSize) {
+func (t *ThreadPool) submitTask(task interface{}) error {
+	select {
+	case <-t.closeHandle:
+		return ErrPoolClosed
+	default:
+	}
+	if t.queueSize == 0 {
 		return ErrQueueFull
 	}
-	t.jobQueue <- task
-	return nil
+	select {
+	case t.jobQueue <- task:
+		return nil
+	default:
+		return ErrQueueFull
+	}
 }
 
 // Execute submits the job to available worker
@@ -52,13 +65,10 @@ func (t *ThreadPool) ExecuteFuture(task Callable) (*Future, error) {
 	return futureTask.Handle, nil
 }
 
-// Close will close the threadpool
-// It sends the stop signal to all the worker that are running
-//TODO: need to check the existing /running task before closing the threadpool
+// Close signals the dispatcher and workers to stop. Running tasks can finish.
+// Leave the queues open because workers and submitters may still be sending.
 func (t *ThreadPool) Close() {
-	close(t.closeHandle) // Stops all the routines
-	close(t.workerPool)  // Closes the Job threadpool
-	close(t.jobQueue)    // Closes the job Queue
+	t.closeOnce.Do(func() { close(t.closeHandle) })
 }
 
 // createPool creates the workers and start listening on the jobQueue
@@ -75,19 +85,23 @@ func (t *ThreadPool) createPool() {
 // dispatch listens to the jobqueue and handles the jobs to the workers
 func (t *ThreadPool) dispatch() {
 	for {
+		var job interface{}
 		select {
-
-		case job := <-t.jobQueue:
-			// Got job
-			func(job interface{}) {
-				//Find a worker for the job
-				jobChannel := <-t.workerPool
-				//Submit job to the worker
-				jobChannel <- job
-			}(job)
-
+		case job = <-t.jobQueue:
 		case <-t.closeHandle:
-			// Close thread threadpool
+			return
+		}
+
+		var jobChannel chan interface{}
+		select {
+		case jobChannel = <-t.workerPool:
+		case <-t.closeHandle:
+			return
+		}
+
+		select {
+		case jobChannel <- job:
+		case <-t.closeHandle:
 			return
 		}
 	}
